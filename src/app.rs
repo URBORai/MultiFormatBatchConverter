@@ -1,5 +1,6 @@
 use crate::engine::{run_batch, BatchConfig, EngineEvent};
 use crate::formats::{Category, SourceMode};
+use crate::settings::AppSettings;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,12 +64,8 @@ impl MultiFormatApp {
         cc.egui_ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
         cc.egui_ctx.set_visuals(visuals);
 
-        apply_font_size(&cc.egui_ctx, DEFAULT_FONT_SIZE);
-
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let default_workers = ((cpus as f64) * 0.75).floor().max(1.0) as usize;
+        let saved = AppSettings::load();
+        apply_font_size(&cc.egui_ctx, saved.font_size);
 
         Self {
             source_mode: SourceMode::Folder,
@@ -78,14 +75,14 @@ impl MultiFormatApp {
             source_files: Vec::new(),
             target_category: Category::Presentation,
             target_format: "pptx".to_string(),
-            upgrade_mode: false,
-            output_dir: String::new(),
+            upgrade_mode: saved.upgrade_mode,
+            output_dir: saved.output_dir,
             custom_name: String::new(),
-            font_size: DEFAULT_FONT_SIZE,
-            max_workers: default_workers,
+            font_size: saved.font_size,
+            max_workers: saved.max_workers,
             show_settings: false,
             show_guide: false,
-            temp_workers: default_workers,
+            temp_workers: saved.max_workers,
             progress: 0.0,
             status_text: "就緒".to_string(),
             logs: Vec::new(),
@@ -119,12 +116,23 @@ impl MultiFormatApp {
         }
     }
 
+    fn save_settings(&self) {
+        AppSettings {
+            output_dir: self.output_dir.clone(),
+            font_size: self.font_size,
+            max_workers: self.max_workers,
+            upgrade_mode: self.upgrade_mode,
+        }
+        .save();
+    }
+
     fn pick_output_dir(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
             .set_title("選擇輸出資料夾")
             .pick_folder()
         {
             self.output_dir = dir.to_string_lossy().to_string();
+            self.save_settings();
         }
     }
 
@@ -428,7 +436,12 @@ impl eframe::App for MultiFormatApp {
 
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.upgrade_mode, "特殊功能：舊版檔案自動升級模式");
+                    if ui
+                        .checkbox(&mut self.upgrade_mode, "特殊功能：舊版檔案自動升級模式")
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
                     ui.colored_label(
                         egui::Color32::from_gray(100),
                         "（僅自動將早期舊格式 .ppt/.pps/.odp→.pptx、.doc/.odt/.rtf→.docx；已是新版或圖片/PDF 檔案將自動略過）",
@@ -490,15 +503,18 @@ impl eframe::App for MultiFormatApp {
                 if ui.button("- 縮小").clicked() {
                     self.font_size = (self.font_size - 1.0).max(10.0);
                     apply_font_size(ctx, self.font_size);
+                    self.save_settings();
                 }
                 ui.label(format!("{} pt", self.font_size as i32));
                 if ui.button("+ 放大").clicked() {
                     self.font_size = (self.font_size + 1.0).min(20.0);
                     apply_font_size(ctx, self.font_size);
+                    self.save_settings();
                 }
                 if ui.button("預設").clicked() {
                     self.font_size = DEFAULT_FONT_SIZE;
                     apply_font_size(ctx, self.font_size);
+                    self.save_settings();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -624,6 +640,7 @@ impl eframe::App for MultiFormatApp {
                         }
                         if ui.button("儲存設定").clicked() {
                             self.max_workers = self.temp_workers;
+                            self.save_settings();
                             self.show_settings = false;
                         }
                     });

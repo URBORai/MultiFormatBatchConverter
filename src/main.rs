@@ -3,6 +3,7 @@
 mod app;
 mod engine;
 mod formats;
+mod settings;
 
 use app::MultiFormatApp;
 use eframe::egui;
