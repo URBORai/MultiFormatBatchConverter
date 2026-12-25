@@ -231,6 +231,9 @@ impl eframe::App for MultiFormatApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             // 1. 來源 group
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
@@ -251,7 +254,7 @@ impl eframe::App for MultiFormatApp {
                     );
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("來源類別：");
                     for cat in [
                         Category::Presentation,
@@ -312,14 +315,16 @@ impl eframe::App for MultiFormatApp {
                             }
                         }
                     };
-                    let w = (ui.available_width() - 80.0).max(120.0);
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut display).desired_width(w),
-                    );
-                    if ui.button("瀏覽...").clicked() {
-                        self.pick_source();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("瀏覽...").clicked() {
+                            self.pick_source();
+                        }
+                        let w = ui.available_width().max(80.0);
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::singleline(&mut display).desired_width(w),
+                        );
+                    });
                 });
             });
 
@@ -331,7 +336,7 @@ impl eframe::App for MultiFormatApp {
                 ui.strong("目標");
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for cat in [
                         Category::Presentation,
                         Category::Image,
@@ -347,7 +352,7 @@ impl eframe::App for MultiFormatApp {
                     }
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("目標格式：");
                     ui.add_enabled_ui(!self.upgrade_mode, |ui| {
                         egui::ComboBox::from_id_salt("dst_fmt")
@@ -379,31 +384,33 @@ impl eframe::App for MultiFormatApp {
                 ui.horizontal(|ui| {
                     ui.label("輸出資料夾：");
                     let mut out_disp = self.output_dir.clone();
-                    let w = (ui.available_width() - 80.0).max(120.0);
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut out_disp).desired_width(w),
-                    );
-                    if ui.button("瀏覽...").clicked() {
-                        self.pick_output_dir();
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("瀏覽...").clicked() {
+                            self.pick_output_dir();
+                        }
+                        let w = ui.available_width().max(80.0);
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::singleline(&mut out_disp).desired_width(w),
+                        );
+                    });
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("自訂輸出檔名（選填）：");
-                    let w = (ui.available_width() - 330.0).max(120.0);
+                    let w = ui.available_width().max(100.0);
                     ui.add(egui::TextEdit::singleline(&mut self.custom_name).desired_width(w));
-                    ui.colored_label(
-                        egui::Color32::from_gray(100),
-                        "（留空沿用原檔名；多檔自動加編號且不覆蓋）",
-                    );
                 });
+                ui.colored_label(
+                    egui::Color32::from_gray(100),
+                    "（留空沿用原檔名；多檔自動加編號且不覆蓋既有檔案）",
+                );
             });
 
             ui.add_space(6.0);
 
             // 3. Controls & Font bar
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         !self.is_running,
@@ -424,15 +431,15 @@ impl eframe::App for MultiFormatApp {
                     self.status_text = "正在停止...".to_string();
                 }
 
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 ui.label("字體大小：");
                 if ui.button("- 縮小").clicked() {
-                    self.font_size = (self.font_size - 1.0).max(9.0);
+                    self.font_size = (self.font_size - 1.0).max(10.0);
                     apply_font_size(ctx, self.font_size);
                 }
                 ui.label(format!("{} pt", self.font_size as i32));
                 if ui.button("+ 放大").clicked() {
-                    self.font_size = (self.font_size + 1.0).min(28.0);
+                    self.font_size = (self.font_size + 1.0).min(20.0);
                     apply_font_size(ctx, self.font_size);
                 }
                 if ui.button("預設").clicked() {
@@ -461,6 +468,7 @@ impl eframe::App for MultiFormatApp {
             // 5. Log area
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
+                ui.set_min_height(150.0);
                 ui.strong("轉檔紀錄");
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -473,6 +481,7 @@ impl eframe::App for MultiFormatApp {
                     });
                 self.scroll_to_bottom = false;
             });
+                });
         });
 
         if self.show_guide {
