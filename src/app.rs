@@ -345,7 +345,7 @@ impl eframe::App for MultiFormatApp {
                     }
                 });
 
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label("目標格式：");
                     ui.add_enabled_ui(!self.upgrade_mode, |ui| {
                         egui::ComboBox::from_id_salt("dst_fmt")
@@ -360,9 +360,17 @@ impl eframe::App for MultiFormatApp {
                                 }
                             });
                     });
-                    ui.checkbox(
-                        &mut self.upgrade_mode,
-                        "升級新格式模式（自動將來源舊版升級，例如 ppt→pptx / doc→docx。非舊版檔案會被略過）",
+                    if self.upgrade_mode {
+                        ui.small("（已啟用舊版升級模式，將依來源副檔名自動對應新版格式）");
+                    }
+                });
+
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.upgrade_mode, "特殊功能：舊版檔案自動升級模式");
+                    ui.colored_label(
+                        egui::Color32::from_gray(100),
+                        "（僅自動將早期舊格式 .ppt/.pps/.odp→.pptx、.doc/.odt/.rtf→.docx；已是新版或圖片/PDF 檔案將自動略過）",
                     );
                 });
 
