@@ -216,10 +216,64 @@ impl MultiFormatApp {
             self.rx = Some(rx);
         }
     }
+
+    fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.is_running {
+            return;
+        }
+        for path in paths {
+            if path.is_dir() {
+                self.source_mode = SourceMode::Folder;
+                self.source_folder = path.to_string_lossy().to_string();
+                self.logs.push(format!("已拖曳指定來源資料夾: {}", path.display()));
+                self.scroll_to_bottom = true;
+            } else if path.is_file() {
+                if self.source_mode != SourceMode::Files {
+                    self.source_mode = SourceMode::Files;
+                    self.source_files.clear();
+                }
+                if self.source_files.is_empty() {
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                        for cat in [
+                            Category::Presentation,
+                            Category::Image,
+                            Category::Pdf,
+                            Category::Document,
+                        ] {
+                            if cat.extensions().iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                                self.source_category = cat;
+                                self.source_format_filter = "全部".to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !self.source_files.contains(&path) {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.source_files.push(path);
+                    self.logs.push(format!("已拖曳加入檔案: {name}"));
+                    self.scroll_to_bottom = true;
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for MultiFormatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        self.handle_dropped_paths(dropped);
+
         self.poll_events();
         if self.is_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -493,7 +547,7 @@ impl eframe::App for MultiFormatApp {
                 .show(ctx, |ui| {
                     ui.strong("只要 4 個步驟即可完成批次轉檔：");
                     ui.add_space(8.0);
-                    ui.label("1. 【來源】選擇「資料夾模式」（自動掃描子資料夾）或「選取檔案模式」（手動複選），再選來源類別與格式後點「瀏覽...」。");
+                    ui.label("1. 【來源】選擇「資料夾模式」（自動掃描子資料夾）或「選取檔案模式」（手動複選），也可直接將檔案或資料夾拖曳進視窗內。");
                     ui.add_space(6.0);
                     ui.label("2. 【目標】選擇要轉出的類別與格式，並設定「輸出資料夾」。若留空「自訂輸出檔名」會保留原本檔名，且遇同名自動加編號不覆蓋。");
                     ui.add_space(6.0);
