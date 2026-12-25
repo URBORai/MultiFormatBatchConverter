@@ -24,6 +24,7 @@ pub struct MultiFormatApp {
 
     font_size: f32,
     max_workers: usize,
+    dark_mode: bool,
     show_settings: bool,
     show_guide: bool,
     temp_workers: usize,
@@ -40,31 +41,8 @@ pub struct MultiFormatApp {
 impl MultiFormatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_cjk_fonts(&cc.egui_ctx);
-        cc.egui_ctx
-            .options_mut(|o| o.theme_preference = egui::ThemePreference::Light);
-        cc.egui_ctx.set_theme(egui::Theme::Light);
-
-        let mut visuals = egui::Visuals::light();
-        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(240, 242, 245);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(240, 242, 245);
-        visuals.widgets.inactive.bg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(160, 170, 180));
-        visuals.widgets.inactive.fg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 20, 20));
-        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(220, 232, 248);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 232, 248);
-        visuals.widgets.hovered.bg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 130, 200));
-        visuals.widgets.hovered.fg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
-        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(195, 215, 240);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(195, 215, 240);
-        visuals.widgets.active.fg_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
-        cc.egui_ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
-        cc.egui_ctx.set_visuals(visuals);
-
         let saved = AppSettings::load();
+        apply_theme(&cc.egui_ctx, saved.dark_mode);
         apply_font_size(&cc.egui_ctx, saved.font_size);
 
         Self {
@@ -80,6 +58,7 @@ impl MultiFormatApp {
             custom_name: String::new(),
             font_size: saved.font_size,
             max_workers: saved.max_workers,
+            dark_mode: saved.dark_mode,
             show_settings: false,
             show_guide: false,
             temp_workers: saved.max_workers,
@@ -122,6 +101,7 @@ impl MultiFormatApp {
             font_size: self.font_size,
             max_workers: self.max_workers,
             upgrade_mode: self.upgrade_mode,
+            dark_mode: self.dark_mode,
         }
         .save();
     }
@@ -525,13 +505,23 @@ impl eframe::App for MultiFormatApp {
                     if ui.button("使用教學").clicked() {
                         self.show_guide = true;
                     }
+                    let theme_lbl = if self.dark_mode {
+                        "淺色模式"
+                    } else {
+                        "深色模式"
+                    };
+                    if ui.button(theme_lbl).clicked() {
+                        self.dark_mode = !self.dark_mode;
+                        apply_theme(ctx, self.dark_mode);
+                        self.save_settings();
+                    }
                 });
             });
 
             ui.add_space(6.0);
 
             // 4. Progress bar
-            ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+            draw_rainbow_progress(ui, self.progress, self.dark_mode);
 
             ui.add_space(6.0);
 
@@ -647,6 +637,116 @@ impl eframe::App for MultiFormatApp {
                 });
         }
     }
+}
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    if dark {
+        ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+        ctx.set_theme(egui::Theme::Dark);
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(30, 32, 36);
+        visuals.window_fill = egui::Color32::from_rgb(36, 39, 44);
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(52, 56, 64);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(52, 56, 64);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 96, 108));
+        visuals.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(235, 238, 242));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(66, 80, 102);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(66, 80, 102);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 160, 230));
+        visuals.widgets.hovered.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(76, 98, 130);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(76, 98, 130);
+        ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+        ctx.set_visuals(visuals);
+    } else {
+        ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Light);
+        ctx.set_theme(egui::Theme::Light);
+        let mut visuals = egui::Visuals::light();
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(240, 242, 245);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(240, 242, 245);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(160, 170, 180));
+        visuals.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 20, 20));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(220, 232, 248);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 232, 248);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 130, 200));
+        visuals.widgets.hovered.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(195, 215, 240);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(195, 215, 240);
+        visuals.widgets.active.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
+        ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
+        ctx.set_visuals(visuals);
+    }
+}
+
+fn draw_rainbow_progress(ui: &mut egui::Ui, progress: f32, dark_mode: bool) {
+    let p = progress.clamp(0.0, 1.0);
+    let desired_size = egui::vec2(ui.available_width(), 24.0);
+    let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+
+    let track_fill = if dark_mode {
+        egui::Color32::from_rgb(44, 48, 54)
+    } else {
+        egui::Color32::from_rgb(230, 233, 238)
+    };
+    let border_col = if dark_mode {
+        egui::Color32::from_rgb(90, 96, 108)
+    } else {
+        egui::Color32::from_rgb(170, 178, 188)
+    };
+
+    ui.painter().rect(
+        rect,
+        egui::Rounding::same(6.0),
+        track_fill,
+        egui::Stroke::new(1.0_f32, border_col),
+    );
+
+    if p > 0.002 {
+        let fill_w = (rect.width() - 2.0) * p;
+        let fill_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+            egui::vec2(fill_w.max(2.0), rect.height() - 2.0),
+        );
+        let mut mesh = egui::Mesh::default();
+        let segments = 24usize;
+        for i in 0..=segments {
+            let t_local = (i as f32) / (segments as f32);
+            let x = egui::lerp(fill_rect.left()..=fill_rect.right(), t_local);
+            let hue = (t_local * p) * 0.82;
+            let col = egui::ecolor::Hsva::new(hue, 0.82, 0.92, 1.0).into();
+            mesh.colored_vertex(egui::pos2(x, fill_rect.top()), col);
+            mesh.colored_vertex(egui::pos2(x, fill_rect.bottom()), col);
+            if i > 0 {
+                let base = ((i - 1) * 2) as u32;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+
+    let pct_text = format!("{:.0}%", p * 100.0);
+    let text_col = if dark_mode {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(20, 20, 20)
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        pct_text,
+        egui::TextStyle::Body.resolve(ui.style()),
+        text_col,
+    );
 }
 
 fn apply_font_size(ctx: &egui::Context, base_size: f32) {

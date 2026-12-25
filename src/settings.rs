@@ -10,6 +10,7 @@ pub struct AppSettings {
     pub font_size: f32,
     pub max_workers: usize,
     pub upgrade_mode: bool,
+    pub dark_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -23,6 +24,7 @@ impl Default for AppSettings {
             font_size: 13.0,
             max_workers: default_workers,
             upgrade_mode: false,
+            dark_mode: false,
         }
     }
 }
