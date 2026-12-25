@@ -1,0 +1,492 @@
+use crate::engine::{run_batch, BatchConfig, EngineEvent};
+use crate::formats::{Category, SourceMode};
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+
+const DEFAULT_FONT_SIZE: f32 = 13.0;
+
+pub struct MultiFormatApp {
+    source_mode: SourceMode,
+    source_category: Category,
+    source_format_filter: String,
+    source_folder: String,
+    source_files: Vec<PathBuf>,
+
+    target_category: Category,
+    target_format: String,
+    upgrade_mode: bool,
+    output_dir: String,
+    custom_name: String,
+
+    font_size: f32,
+    progress: f32,
+    status_text: String,
+    logs: Vec<String>,
+    scroll_to_bottom: bool,
+
+    is_running: bool,
+    stop_flag: Arc<AtomicBool>,
+    rx: Option<Receiver<EngineEvent>>,
+}
+
+impl MultiFormatApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_cjk_fonts(&cc.egui_ctx);
+        cc.egui_ctx
+            .options_mut(|o| o.theme_preference = egui::ThemePreference::Light);
+        cc.egui_ctx.set_theme(egui::Theme::Light);
+
+        let mut visuals = egui::Visuals::light();
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(240, 242, 245);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(240, 242, 245);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(160, 170, 180));
+        visuals.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 20, 20));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(220, 232, 248);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(220, 232, 248);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 130, 200));
+        visuals.widgets.hovered.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(195, 215, 240);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(195, 215, 240);
+        visuals.widgets.active.fg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 10, 10));
+        cc.egui_ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
+        cc.egui_ctx.set_visuals(visuals);
+
+        apply_font_size(&cc.egui_ctx, DEFAULT_FONT_SIZE);
+
+        Self {
+            source_mode: SourceMode::Folder,
+            source_category: Category::Presentation,
+            source_format_filter: "全部".to_string(),
+            source_folder: String::new(),
+            source_files: Vec::new(),
+            target_category: Category::Presentation,
+            target_format: "pptx".to_string(),
+            upgrade_mode: false,
+            output_dir: String::new(),
+            custom_name: String::new(),
+            font_size: DEFAULT_FONT_SIZE,
+            progress: 0.0,
+            status_text: "就緒".to_string(),
+            logs: Vec::new(),
+            scroll_to_bottom: false,
+            is_running: false,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            rx: None,
+        }
+    }
+
+    fn pick_source(&mut self) {
+        match self.source_mode {
+            SourceMode::Folder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("選擇來源資料夾")
+                    .pick_folder()
+                {
+                    self.source_folder = dir.to_string_lossy().to_string();
+                }
+            }
+            SourceMode::Files => {
+                let exts = self.source_category.extensions();
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title("選擇來源檔案（可複選）")
+                    .add_filter(self.source_category.label(), exts)
+                    .pick_files()
+                {
+                    self.source_files = files;
+                }
+            }
+        }
+    }
+
+    fn pick_output_dir(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("選擇輸出資料夾")
+            .pick_folder()
+        {
+            self.output_dir = dir.to_string_lossy().to_string();
+        }
+    }
+
+    fn start(&mut self) {
+        let has_source = match self.source_mode {
+            SourceMode::Folder => !self.source_folder.trim().is_empty(),
+            SourceMode::Files => !self.source_files.is_empty(),
+        };
+        if !has_source {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("提示")
+                .set_description("請先選擇來源資料夾或來源檔案！")
+                .show();
+            return;
+        }
+        if self.output_dir.trim().is_empty() {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("提示")
+                .set_description("請先選擇輸出資料夾！")
+                .show();
+            return;
+        }
+
+        self.logs.clear();
+        self.progress = 0.0;
+        self.is_running = true;
+        self.status_text = "轉檔中...".to_string();
+        self.stop_flag.store(false, Ordering::SeqCst);
+
+        let cfg = BatchConfig {
+            source_mode: self.source_mode,
+            source_category: self.source_category,
+            source_format_filter: self.source_format_filter.clone(),
+            source_folder: PathBuf::from(&self.source_folder),
+            source_files: self.source_files.clone(),
+            target_category: self.target_category,
+            target_format: self.target_format.clone(),
+            upgrade_mode: self.upgrade_mode,
+            output_dir: PathBuf::from(&self.output_dir),
+            custom_name: self.custom_name.clone(),
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let stop = Arc::clone(&self.stop_flag);
+        std::thread::spawn(move || run_batch(cfg, stop, tx));
+    }
+
+    fn poll_events(&mut self) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::Log(msg) => {
+                    self.logs.push(msg);
+                    self.scroll_to_bottom = true;
+                }
+                EngineEvent::Progress { done, total } => {
+                    if total > 0 {
+                        self.progress = (done as f32) / (total as f32);
+                    }
+                }
+                EngineEvent::Status(s) => {
+                    self.status_text = s;
+                }
+                EngineEvent::Finished {
+                    success,
+                    skipped,
+                    failed,
+                    cancelled,
+                } => {
+                    finished = true;
+                    self.is_running = false;
+                    self.status_text = if cancelled {
+                        "已停止".to_string()
+                    } else {
+                        format!("完成（成功 {success}、略過 {skipped}、失敗 {failed}）")
+                    };
+                    self.logs.push(format!("=== {} ===", self.status_text));
+                    self.scroll_to_bottom = true;
+                }
+            }
+        }
+        if !finished {
+            self.rx = Some(rx);
+        }
+    }
+}
+
+impl eframe::App for MultiFormatApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events();
+        if self.is_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.label(&self.status_text);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // 1. 來源 group
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("來源");
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("來源模式：");
+                    ui.radio_value(
+                        &mut self.source_mode,
+                        SourceMode::Folder,
+                        "資料夾模式（將遞迴掃描並轉換該資料夾內所有支援的檔案）",
+                    );
+                    ui.radio_value(
+                        &mut self.source_mode,
+                        SourceMode::Files,
+                        "選取檔案模式（僅轉換您手動選擇的特定檔案，支援複選）",
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("來源類別：");
+                    for cat in [
+                        Category::Presentation,
+                        Category::Image,
+                        Category::Pdf,
+                        Category::Document,
+                    ] {
+                        if ui
+                            .radio_value(&mut self.source_category, cat, cat.label())
+                            .changed()
+                        {
+                            self.source_format_filter = "全部".to_string();
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("來源格式：");
+                    egui::ComboBox::from_id_salt("src_fmt")
+                        .selected_text(&self.source_format_filter)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.source_format_filter,
+                                "全部".to_string(),
+                                "全部",
+                            );
+                            for ext in self.source_category.extensions() {
+                                ui.selectable_value(
+                                    &mut self.source_format_filter,
+                                    (*ext).to_string(),
+                                    *ext,
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    let lbl = match self.source_mode {
+                        SourceMode::Folder => "來源資料夾：",
+                        SourceMode::Files => "來源檔案：　",
+                    };
+                    ui.label(lbl);
+                    let mut display = match self.source_mode {
+                        SourceMode::Folder => self.source_folder.clone(),
+                        SourceMode::Files => {
+                            if self.source_files.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "已選取 {} 個檔案 ({})",
+                                    self.source_files.len(),
+                                    self.source_files
+                                        .iter()
+                                        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            }
+                        }
+                    };
+                    let w = (ui.available_width() - 80.0).max(120.0);
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut display).desired_width(w),
+                    );
+                    if ui.button("瀏覽...").clicked() {
+                        self.pick_source();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // 2. 目標 group
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("目標");
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    for cat in [
+                        Category::Presentation,
+                        Category::Image,
+                        Category::Pdf,
+                        Category::Document,
+                    ] {
+                        if ui
+                            .radio_value(&mut self.target_category, cat, cat.label())
+                            .changed()
+                        {
+                            self.target_format = cat.default_target_format().to_string();
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("目標格式：");
+                    ui.add_enabled_ui(!self.upgrade_mode, |ui| {
+                        egui::ComboBox::from_id_salt("dst_fmt")
+                            .selected_text(&self.target_format)
+                            .show_ui(ui, |ui| {
+                                for ext in self.target_category.extensions() {
+                                    ui.selectable_value(
+                                        &mut self.target_format,
+                                        (*ext).to_string(),
+                                        *ext,
+                                    );
+                                }
+                            });
+                    });
+                    ui.checkbox(
+                        &mut self.upgrade_mode,
+                        "升級新格式模式（自動將來源舊版升級，例如 ppt→pptx / doc→docx。非舊版檔案會被略過）",
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("輸出資料夾：");
+                    let mut out_disp = self.output_dir.clone();
+                    let w = (ui.available_width() - 80.0).max(120.0);
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut out_disp).desired_width(w),
+                    );
+                    if ui.button("瀏覽...").clicked() {
+                        self.pick_output_dir();
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("自訂輸出檔名（選填）：");
+                    let w = ui.available_width().max(120.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_name).desired_width(w));
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Controls & Font bar
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.is_running,
+                        egui::Button::new("開始").min_size(egui::vec2(72.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.start();
+                }
+                if ui
+                    .add_enabled(
+                        self.is_running,
+                        egui::Button::new("停止").min_size(egui::vec2(72.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.stop_flag.store(true, Ordering::SeqCst);
+                    self.status_text = "正在停止...".to_string();
+                }
+
+                ui.add_space(16.0);
+                ui.label("字體大小：");
+                if ui.button("- 縮小").clicked() {
+                    self.font_size = (self.font_size - 1.0).max(9.0);
+                    apply_font_size(ctx, self.font_size);
+                }
+                ui.label(format!("{} pt", self.font_size as i32));
+                if ui.button("+ 放大").clicked() {
+                    self.font_size = (self.font_size + 1.0).min(28.0);
+                    apply_font_size(ctx, self.font_size);
+                }
+                if ui.button("預設").clicked() {
+                    self.font_size = DEFAULT_FONT_SIZE;
+                    apply_font_size(ctx, self.font_size);
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 4. Progress bar
+            ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+
+            ui.add_space(6.0);
+
+            // 5. Log area
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.strong("轉檔紀錄");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.scroll_to_bottom)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.label(line);
+                        }
+                    });
+                self.scroll_to_bottom = false;
+            });
+        });
+    }
+}
+
+fn apply_font_size(ctx: &egui::Context, base_size: f32) {
+    let mut style = (*ctx.style()).clone();
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(base_size));
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(base_size),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional((base_size * 0.85).max(9.0)),
+    );
+    ctx.set_style(style);
+}
+
+fn setup_cjk_fonts(ctx: &egui::Context) {
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\msjhbd.ttc",
+        r"C:\Windows\Fonts\mingliu.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "cjk_font".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk_font".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk_font".to_owned());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
