@@ -1,28 +1,33 @@
 use crate::formats::{upgrade_target_ext, Category, SourceMode};
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use image::ImageFormat;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
-use walkdir::WalkDir;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+static OFFICE_COM_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub source_mode: SourceMode,
     pub source_category: Category,
-    pub source_format_filter: String, // "全部" or extension without dot
+    pub source_format_filter: String,
     pub source_folder: PathBuf,
     pub source_files: Vec<PathBuf>,
-    pub target_category: Category,
     pub target_format: String,
     pub upgrade_mode: bool,
     pub output_dir: PathBuf,
     pub custom_name: String,
+    pub max_workers: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +35,12 @@ pub enum EngineEvent {
     Log(String),
     Progress { done: usize, total: usize },
     Status(String),
-    Finished { success: usize, skipped: usize, failed: usize, cancelled: bool },
+    Finished {
+        success: usize,
+        skipped: usize,
+        failed: usize,
+        cancelled: bool,
+    },
 }
 
 pub fn collect_source_files(cfg: &BatchConfig) -> Vec<PathBuf> {
@@ -98,103 +108,127 @@ pub fn run_batch(cfg: BatchConfig, stop: Arc<AtomicBool>, tx: Sender<EngineEvent
         return;
     }
 
-    let _ = tx.send(EngineEvent::Log(format!("共掃描到 {total} 個檔案，準備開始轉檔...")));
+    let worker_count = cfg.max_workers.max(1).min(total.max(1));
+    let _ = tx.send(EngineEvent::Log(format!(
+        "共掃描到 {total} 個檔案，使用 {worker_count} 核心並行轉檔中..."
+    )));
 
-    let mut success = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
+    let indexed: Vec<(usize, PathBuf)> = files.into_iter().enumerate().collect();
+    let queue = Arc::new(Mutex::new(VecDeque::from(indexed)));
+    let path_lock = Arc::new(Mutex::new(()));
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let success = Arc::new(AtomicUsize::new(0));
+    let skipped = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
 
-    for (idx, src) in files.iter().enumerate() {
-        if stop.load(Ordering::SeqCst) {
-            let _ = tx.send(EngineEvent::Log("使用者已停止轉檔。".to_string()));
-            let _ = tx.send(EngineEvent::Finished {
-                success,
-                skipped,
-                failed,
-                cancelled: true,
-            });
-            return;
-        }
+    std::thread::scope(|scope| {
+        for worker_id in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let path_lock = Arc::clone(&path_lock);
+            let done_count = Arc::clone(&done_count);
+            let success = Arc::clone(&success);
+            let skipped = Arc::clone(&skipped);
+            let failed = Arc::clone(&failed);
+            let stop = Arc::clone(&stop);
+            let tx = tx.clone();
+            let cfg = &cfg;
 
-        let _ = tx.send(EngineEvent::Status(format!(
-            "處理中 ({}/{})...",
-            idx + 1,
-            total
-        )));
+            scope.spawn(move || loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next_item = {
+                    let mut q = queue.lock().unwrap();
+                    q.pop_front()
+                };
+                let Some((idx, src)) = next_item else {
+                    break;
+                };
 
-        let src_ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+                let src_ext = src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
 
-        let target_ext = if cfg.upgrade_mode {
-            match upgrade_target_ext(&src_ext) {
-                Some(up) => up.to_string(),
-                None => {
-                    skipped += 1;
+                let target_ext = if cfg.upgrade_mode {
+                    match upgrade_target_ext(&src_ext) {
+                        Some(up) => up.to_string(),
+                        None => {
+                            skipped.fetch_add(1, Ordering::SeqCst);
+                            let _ = tx.send(EngineEvent::Log(format!(
+                                "[略過] {}（非舊版格式）",
+                                src.display()
+                            )));
+                            let d = done_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = tx.send(EngineEvent::Progress { done: d, total });
+                            let _ = tx.send(EngineEvent::Status(format!("處理中 ({d}/{total})...")));
+                            continue;
+                        }
+                    }
+                } else {
+                    cfg.target_format.to_ascii_lowercase()
+                };
+
+                if src_ext == target_ext {
+                    skipped.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(EngineEvent::Log(format!(
-                        "[略過] {}（非舊版格式）",
+                        "[略過] {}（來源與目標格式相同）",
                         src.display()
                     )));
-                    let _ = tx.send(EngineEvent::Progress {
-                        done: idx + 1,
-                        total,
-                    });
+                    let d = done_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = tx.send(EngineEvent::Progress { done: d, total });
+                    let _ = tx.send(EngineEvent::Status(format!("處理中 ({d}/{total})...")));
                     continue;
                 }
-            }
-        } else {
-            cfg.target_format.to_ascii_lowercase()
-        };
 
-        if src_ext == target_ext {
-            skipped += 1;
-            let _ = tx.send(EngineEvent::Log(format!(
-                "[略過] {}（來源與目標格式相同）",
-                src.display()
-            )));
-            let _ = tx.send(EngineEvent::Progress {
-                done: idx + 1,
-                total,
+                let out_path = {
+                    let _g = path_lock.lock().unwrap();
+                    let p = build_output_path(cfg, &src, &target_ext, idx, total);
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    // Reserve path immediately to prevent collision across workers
+                    let _ = std::fs::File::create(&p);
+                    p
+                };
+
+                match convert_one(&src, &out_path, cfg.source_category, &target_ext, worker_id) {
+                    Ok(()) => {
+                        success.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.send(EngineEvent::Log(format!(
+                            "[成功] {} -> {}",
+                            src.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            out_path.display()
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&out_path);
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.send(EngineEvent::Log(format!(
+                            "[失敗] {} - 原因: {err}",
+                            src.display()
+                        )));
+                    }
+                }
+
+                let d = done_count.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = tx.send(EngineEvent::Progress { done: d, total });
+                let _ = tx.send(EngineEvent::Status(format!("處理中 ({d}/{total})...")));
             });
-            continue;
         }
+    });
 
-        let out_path = build_output_path(&cfg, src, &target_ext, idx, total);
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
-        match convert_one(src, &out_path, cfg.source_category, &target_ext) {
-            Ok(()) => {
-                success += 1;
-                let _ = tx.send(EngineEvent::Log(format!(
-                    "[成功] {} -> {}",
-                    src.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                    out_path.display()
-                )));
-            }
-            Err(err) => {
-                failed += 1;
-                let _ = tx.send(EngineEvent::Log(format!(
-                    "[失敗] {} - 原因: {err}",
-                    src.display()
-                )));
-            }
-        }
-
-        let _ = tx.send(EngineEvent::Progress {
-            done: idx + 1,
-            total,
-        });
+    let cancelled = stop.load(Ordering::SeqCst);
+    if cancelled {
+        let _ = tx.send(EngineEvent::Log("使用者已停止轉檔。".to_string()));
     }
 
     let _ = tx.send(EngineEvent::Finished {
-        success,
-        skipped,
-        failed,
-        cancelled: false,
+        success: success.load(Ordering::SeqCst),
+        skipped: skipped.load(Ordering::SeqCst),
+        failed: failed.load(Ordering::SeqCst),
+        cancelled,
     });
 }
 
@@ -250,26 +284,27 @@ fn convert_one(
     dst: &Path,
     src_cat: Category,
     target_ext: &str,
+    worker_id: usize,
 ) -> Result<(), String> {
     let is_target_image = Category::Image
         .extensions()
         .iter()
         .any(|e| e.eq_ignore_ascii_case(target_ext));
 
-    // 1. Image -> Image (Pure Rust)
+    // 1. Image -> Image (1:1 lossless / quality 100 for JPEG)
     if src_cat == Category::Image && is_target_image {
         return convert_image_to_image(src, dst, target_ext);
     }
 
-    // 2. Image -> PDF (Pure Rust)
+    // 2. Image -> PDF (1:1 lossless FlateDecode)
     if src_cat == Category::Image && target_ext == "pdf" {
-        return convert_image_to_pdf(src, dst);
+        return convert_image_to_lossless_pdf(src, dst);
     }
 
     // 3. Presentation / Document -> Presentation / Document / PDF / Image
     if matches!(src_cat, Category::Presentation | Category::Document) {
         if let Some(soffice) = find_libreoffice() {
-            return convert_with_libreoffice(&soffice, src, dst, target_ext);
+            return convert_with_libreoffice(&soffice, src, dst, target_ext, worker_id);
         }
         #[cfg(windows)]
         {
@@ -284,7 +319,7 @@ fn convert_one(
     // 4. PDF -> Image / Document
     if src_cat == Category::Pdf {
         if let Some(soffice) = find_libreoffice() {
-            return convert_with_libreoffice(&soffice, src, dst, target_ext);
+            return convert_with_libreoffice(&soffice, src, dst, target_ext, worker_id);
         }
         return Err("轉換 PDF 需安裝 LibreOffice (soffice)。".to_string());
     }
@@ -294,37 +329,50 @@ fn convert_one(
 
 fn convert_image_to_image(src: &Path, dst: &Path, target_ext: &str) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("讀取圖片失敗: {e}"))?;
-    let fmt = match target_ext {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::WebP,
-        "bmp" => ImageFormat::Bmp,
-        "tiff" => ImageFormat::Tiff,
-        "gif" => ImageFormat::Gif,
-        "ico" => ImageFormat::Ico,
-        _ => return Err(format!("不支援的圖片格式: {target_ext}")),
-    };
-
-    if matches!(fmt, ImageFormat::Jpeg | ImageFormat::Bmp) {
-        img.to_rgb8()
-            .save_with_format(dst, fmt)
-            .map_err(|e| format!("寫入圖片失敗: {e}"))
-    } else {
-        img.save_with_format(dst, fmt)
-            .map_err(|e| format!("寫入圖片失敗: {e}"))
+    match target_ext {
+        "jpg" | "jpeg" => {
+            let rgb = img.to_rgb8();
+            let mut f = std::fs::File::create(dst).map_err(|e| format!("建立檔案失敗: {e}"))?;
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 100);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("寫入最高畫質 JPEG 失敗: {e}"))
+        }
+        "bmp" => img
+            .to_rgb8()
+            .save_with_format(dst, ImageFormat::Bmp)
+            .map_err(|e| format!("寫入 BMP 失敗: {e}")),
+        "png" => img
+            .save_with_format(dst, ImageFormat::Png)
+            .map_err(|e| format!("寫入 PNG 失敗: {e}")),
+        "webp" => img
+            .save_with_format(dst, ImageFormat::WebP)
+            .map_err(|e| format!("寫入 WebP 失敗: {e}")),
+        "tiff" => img
+            .save_with_format(dst, ImageFormat::Tiff)
+            .map_err(|e| format!("寫入 TIFF 失敗: {e}")),
+        "gif" => img
+            .save_with_format(dst, ImageFormat::Gif)
+            .map_err(|e| format!("寫入 GIF 失敗: {e}")),
+        "ico" => img
+            .save_with_format(dst, ImageFormat::Ico)
+            .map_err(|e| format!("寫入 ICO 失敗: {e}")),
+        _ => Err(format!("不支援的圖片格式: {target_ext}")),
     }
 }
 
-/// Pure-Rust single-image PDF 1.4 writer embedding JPEG stream.
-fn convert_image_to_pdf(src: &Path, dst: &Path) -> Result<(), String> {
+/// Pure-Rust 1:1 lossless PDF 1.4 writer using Zlib (/Filter /FlateDecode) RGB pixels.
+fn convert_image_to_lossless_pdf(src: &Path, dst: &Path) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("讀取圖片失敗: {e}"))?;
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
 
-    let mut jpg_bytes = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, 90);
-    enc.encode_image(&rgb)
-        .map_err(|e| format!("編碼 JPEG 失敗: {e}"))?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(rgb.as_raw())
+        .map_err(|e| format!("壓縮影像像素失敗: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("完成 Zlib 壓縮失敗: {e}"))?;
 
     let mut pdf = Vec::new();
     let mut offsets = Vec::new();
@@ -345,11 +393,11 @@ fn convert_image_to_pdf(src: &Path, dst: &Path) -> Result<(), String> {
 
     offsets.push(pdf.len());
     let img_header = format!(
-        "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
-        jpg_bytes.len()
+        "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed.len()
     );
     pdf.extend_from_slice(img_header.as_bytes());
-    pdf.extend_from_slice(&jpg_bytes);
+    pdf.extend_from_slice(&compressed);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
     let content_stream = format!("q\n{w} 0 0 {h} 0 0 cm\n/Im0 Do\nQ\n");
@@ -367,10 +415,7 @@ fn convert_image_to_pdf(src: &Path, dst: &Path) -> Result<(), String> {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
-        )
-        .as_bytes(),
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
     );
 
     let mut f = std::fs::File::create(dst).map_err(|e| format!("建立 PDF 失敗: {e}"))?;
@@ -412,18 +457,24 @@ fn convert_with_libreoffice(
     src: &Path,
     dst: &Path,
     target_ext: &str,
+    worker_id: usize,
 ) -> Result<(), String> {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "mfbc_lo_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("mfbc_lo_{worker_id}_{stamp}"));
+    let profile_dir = std::env::temp_dir().join(format!("mfbc_lo_prof_{worker_id}_{stamp}"));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+
+    let profile_url = format!(
+        "-env:UserInstallation=file:///{}",
+        profile_dir.to_string_lossy().replace('\\', "/")
+    );
 
     let mut cmd = Command::new(soffice);
-    cmd.args(["--headless", "--convert-to", target_ext, "--outdir"])
+    cmd.args([&profile_url, "--headless", "--convert-to", target_ext, "--outdir"])
         .arg(&tmp_dir)
         .arg(src)
         .stdout(Stdio::null())
@@ -435,6 +486,8 @@ fn convert_with_libreoffice(
     let out = cmd
         .output()
         .map_err(|e| format!("無法執行 LibreOffice: {e}"))?;
+
+    let _ = std::fs::remove_dir_all(&profile_dir);
 
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -464,15 +517,18 @@ fn convert_with_ms_office_com(
     src_cat: Category,
     target_ext: &str,
 ) -> Result<(), String> {
+    let lock = OFFICE_COM_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap();
+
     let src_s = src.to_string_lossy().replace('\'', "''");
     let dst_s = dst.to_string_lossy().replace('\'', "''");
 
     let script = match src_cat {
         Category::Presentation => {
             let pp_fmt = match target_ext {
-                "pptx" => 24, // ppSaveAsOpenXMLPresentation
-                "pdf" => 32,  // ppSaveAsPDF
-                "png" => 18,  // ppSaveAsPNG
+                "pptx" => 24,
+                "pdf" => 32,
+                "png" => 18,
                 "jpg" | "jpeg" => 17,
                 _ => return Err(format!("Microsoft PowerPoint 不支援轉為 {target_ext}")),
             };
@@ -485,8 +541,8 @@ fn convert_with_ms_office_com(
         }
         Category::Document => {
             let wd_fmt = match target_ext {
-                "docx" => 16, // wdFormatDocumentDefault
-                "pdf" => 17,  // wdFormatPDF
+                "docx" => 16,
+                "pdf" => 17,
                 "rtf" => 6,
                 "txt" => 2,
                 _ => return Err(format!("Microsoft Word 不支援轉為 {target_ext}")),
@@ -510,7 +566,9 @@ fn convert_with_ms_office_com(
 
     if !out.status.success() || !dst.exists() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Office COM 轉檔失敗（請確認已安裝 LibreOffice 或 Microsoft Office）: {err}"));
+        return Err(format!(
+            "Office COM 轉檔失敗（請確認已安裝 LibreOffice 或 Microsoft Office）: {err}"
+        ));
     }
     Ok(())
 }

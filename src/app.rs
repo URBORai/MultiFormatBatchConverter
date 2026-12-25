@@ -22,6 +22,9 @@ pub struct MultiFormatApp {
     custom_name: String,
 
     font_size: f32,
+    max_workers: usize,
+    show_settings: bool,
+    temp_workers: usize,
     progress: f32,
     status_text: String,
     logs: Vec<String>,
@@ -61,6 +64,11 @@ impl MultiFormatApp {
 
         apply_font_size(&cc.egui_ctx, DEFAULT_FONT_SIZE);
 
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let default_workers = ((cpus as f64) * 0.75).floor().max(1.0) as usize;
+
         Self {
             source_mode: SourceMode::Folder,
             source_category: Category::Presentation,
@@ -73,6 +81,9 @@ impl MultiFormatApp {
             output_dir: String::new(),
             custom_name: String::new(),
             font_size: DEFAULT_FONT_SIZE,
+            max_workers: default_workers,
+            show_settings: false,
+            temp_workers: default_workers,
             progress: 0.0,
             status_text: "就緒".to_string(),
             logs: Vec::new(),
@@ -149,11 +160,11 @@ impl MultiFormatApp {
             source_format_filter: self.source_format_filter.clone(),
             source_folder: PathBuf::from(&self.source_folder),
             source_files: self.source_files.clone(),
-            target_category: self.target_category,
             target_format: self.target_format.clone(),
             upgrade_mode: self.upgrade_mode,
             output_dir: PathBuf::from(&self.output_dir),
             custom_name: self.custom_name.clone(),
+            max_workers: self.max_workers,
         };
 
         let (tx, rx) = mpsc::channel();
@@ -414,6 +425,13 @@ impl eframe::App for MultiFormatApp {
                     self.font_size = DEFAULT_FONT_SIZE;
                     apply_font_size(ctx, self.font_size);
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("設定").clicked() {
+                        self.temp_workers = self.max_workers;
+                        self.show_settings = true;
+                    }
+                });
             });
 
             ui.add_space(6.0);
@@ -439,6 +457,70 @@ impl eframe::App for MultiFormatApp {
                 self.scroll_to_bottom = false;
             });
         });
+
+        if self.show_settings {
+            let max_c = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            egui::Window::new("效能設定")
+                .collapsible(false)
+                .resizable(false)
+                .min_width(440.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("選擇運作模式或手動調整核心數：");
+                    ui.add_space(8.0);
+                    ui.columns(4, |cols| {
+                        let p25 = ((max_c as f64) * 0.25).floor().max(1.0) as usize;
+                        let p50 = ((max_c as f64) * 0.50).floor().max(1.0) as usize;
+                        let p75 = ((max_c as f64) * 0.75).floor().max(1.0) as usize;
+                        if cols[0]
+                            .add_sized([cols[0].available_width(), 32.0], egui::Button::new("安靜 (25%)"))
+                            .clicked()
+                        {
+                            self.temp_workers = p25;
+                        }
+                        if cols[1]
+                            .add_sized([cols[1].available_width(), 32.0], egui::Button::new("平衡 (50%)"))
+                            .clicked()
+                        {
+                            self.temp_workers = p50;
+                        }
+                        if cols[2]
+                            .add_sized([cols[2].available_width(), 32.0], egui::Button::new("效能 (75%)"))
+                            .clicked()
+                        {
+                            self.temp_workers = p75;
+                        }
+                        if cols[3]
+                            .add_sized([cols[3].available_width(), 32.0], egui::Button::new("滿速 (100%)"))
+                            .clicked()
+                        {
+                            self.temp_workers = max_c;
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.scope(|ui| {
+                        let slider_w = (ui.available_width() - 95.0).max(200.0);
+                        ui.style_mut().spacing.slider_width = slider_w;
+                        ui.add(egui::Slider::new(&mut self.temp_workers, 1..=max_c).text("核心"));
+                    });
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        ui.strong(format!("目前設定：{} 核心", self.temp_workers));
+                    });
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            self.show_settings = false;
+                        }
+                        if ui.button("儲存設定").clicked() {
+                            self.max_workers = self.temp_workers;
+                            self.show_settings = false;
+                        }
+                    });
+                });
+        }
     }
 }
 
