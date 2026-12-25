@@ -24,6 +24,7 @@ pub struct MultiFormatApp {
     font_size: f32,
     max_workers: usize,
     show_settings: bool,
+    show_guide: bool,
     temp_workers: usize,
     progress: f32,
     status_text: String,
@@ -83,6 +84,7 @@ impl MultiFormatApp {
             font_size: DEFAULT_FONT_SIZE,
             max_workers: default_workers,
             show_settings: false,
+            show_guide: false,
             temp_workers: default_workers,
             progress: 0.0,
             status_text: "就緒".to_string(),
@@ -389,8 +391,12 @@ impl eframe::App for MultiFormatApp {
 
                 ui.horizontal(|ui| {
                     ui.label("自訂輸出檔名（選填）：");
-                    let w = ui.available_width().max(120.0);
+                    let w = (ui.available_width() - 330.0).max(120.0);
                     ui.add(egui::TextEdit::singleline(&mut self.custom_name).desired_width(w));
+                    ui.colored_label(
+                        egui::Color32::from_gray(100),
+                        "（留空沿用原檔名；多檔自動加編號且不覆蓋）",
+                    );
                 });
             });
 
@@ -439,6 +445,9 @@ impl eframe::App for MultiFormatApp {
                         self.temp_workers = self.max_workers;
                         self.show_settings = true;
                     }
+                    if ui.button("使用教學").clicked() {
+                        self.show_guide = true;
+                    }
                 });
             });
 
@@ -465,6 +474,34 @@ impl eframe::App for MultiFormatApp {
                 self.scroll_to_bottom = false;
             });
         });
+
+        if self.show_guide {
+            egui::Window::new("使用教學（操作導覽）")
+                .collapsible(false)
+                .resizable(false)
+                .min_width(560.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.strong("只要 4 個步驟即可完成批次轉檔：");
+                    ui.add_space(8.0);
+                    ui.label("1. 【來源】選擇「資料夾模式」（自動掃描子資料夾）或「選取檔案模式」（手動複選），再選來源類別與格式後點「瀏覽...」。");
+                    ui.add_space(6.0);
+                    ui.label("2. 【目標】選擇要轉出的類別與格式，並設定「輸出資料夾」。若留空「自訂輸出檔名」會保留原本檔名，且遇同名自動加編號不覆蓋。");
+                    ui.add_space(6.0);
+                    ui.label("3. 【開始轉檔】按下「開始」後即可在下方看到即時進度與轉檔紀錄；若需調整並行速度，可點右側「設定」調整核心數。");
+                    ui.add_space(6.0);
+                    ui.label("4. 【特殊功能】若要將早期舊檔（如 .ppt / .doc）批次升為新版（.pptx / .docx），可勾選「舊版檔案自動升級模式」。");
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.small("畫質與引擎說明：圖片互轉與圖片轉 PDF 皆採 1:1 無損或最高畫質（JPG 100）；簡報 / 文件 / PDF 轉換需本機已安裝 LibreOffice 或 Microsoft Office。");
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("我知道了").clicked() {
+                            self.show_guide = false;
+                        }
+                    });
+                });
+        }
 
         if self.show_settings {
             let max_c = std::thread::available_parallelism()
